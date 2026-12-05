@@ -1,0 +1,98 @@
+# Renders the Axolotl Minecraft short (engines/minecraft, composition AxolotlShort) in parallel chunks.
+# Mojang textures are NOT in the repo: each job downloads the official 1.21.11 client jar and extracts them.
+# Output: 1080x1920, 24fps, captions burned in, voice mixed in, <= 30 MB (2-pass bitrate cap, resolution kept).
+name: Render Axolotl short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "output frames per parallel job (1032 total @24fps, max 20 jobs)", default: "52" }
+env:
+  MC_VERSION: "1.21.11"
+  COMP: AxolotlShort
+  BASE: mc-preview/axolotl/short
+  SRC_TOTAL: "1290"   # 30fps frames of the composition (VOICE_END)
+  OUT_TOTAL: "1032"   # 24fps output frames = 43.0 s
+  AUDIO: projects/axolotl/voice.mp3
+  CAPS: projects/axolotl/caps.ass
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json
+          t0=int("${{ env.OUT_TOTAL }}"); c=int("${{ inputs.chunk_frames }}" or 52); t=t0; c=max(c,-(-t0//20))
+          print("matrix="+json.dumps({"include":[{"idx":i,"start":s,"end":min(s+c,t)} for i,s in enumerate(range(0,t,c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    defaults: { run: { working-directory: claude-shorts-skills-main/engines/minecraft } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+      - run: npm ci || npm install
+      - name: Official Mojang client jar -> textures
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the sets (build_axolotl.py also copies the skin and writes the plan)
+        run: python3 scripts/axolotl/build_axolotl.py
+      - run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 processes)
+        run: |
+          for k in 0 1; do node scripts/ci/render_frames.mjs $k 2 ${{ matrix.start }} ${{ matrix.end }} & done
+          wait
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - run: |
+          ffmpeg -y -v error -framerate 24 -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: claude-shorts-skills-main/engines/minecraft/chunk.mp4, retention-days: 3 }
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: claude-shorts-skills-main/engines/minecraft } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - uses: actions/download-artifact@v4
+        with: { path: claude-shorts-skills-main/engines/minecraft/chunks, pattern: "chunk-*" }
+      - name: Minecraft sound effects (fetched from Mojang's official asset server)
+        run: python3 scripts/axolotl/sfx.py sfx.wav out/sfx
+      - name: Concat, captions, audio, size cap
+        run: |
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          if [ -f sfx.wav ]; then
+            ffmpeg -y -v error -i "$AUDIO" -i sfx.wav -filter_complex "[1:a]volume=0.85[s];[0:a][s]amix=inputs=2:normalize=0:duration=longest" -ar 48000 mix.wav
+          else ffmpeg -y -v error -i "$AUDIO" -ar 48000 mix.wav; fi
+          AUDIO=mix.wav
+          V="subtitles=$CAPS"; DUR=$(python3 -c "print($OUT_TOTAL/24)")
+          enc() { ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "$V" -map 0:v -map 1:a -c:a aac -b:a 128k -shortest -movflags +faststart "$@"; }
+          enc -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p -r 24 sniffer.mp4
+          if [ $(stat -c%s sniffer.mp4) -gt 30000000 ]; then
+            BR=$(python3 -c "print(int(28.5e6*8/$DUR/1000-128))")
+            ffmpeg -y -v error -i raw.mp4 -vf "$V" -c:v libx264 -preset slow -b:v ${BR}k -pass 1 -an -pix_fmt yuv420p -r 24 -f null /dev/null
+            ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -b:v ${BR}k -pass 2 -pix_fmt yuv420p -r 24 -c:a aac -b:a 128k -shortest -movflags +faststart sniffer.mp4
+          fi
+          ls -l sniffer.mp4; ffprobe -v error -show_entries stream=width,height,r_frame_rate -of csv sniffer.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 sniffer.mp4); echo "frames=$N expected=$OUT_TOTAL"
+          test "$N" -eq "$OUT_TOTAL"
+          mv sniffer.mp4 axolotl.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: axolotl-short, path: claude-shorts-skills-main/engines/minecraft/axolotl.mp4 }
